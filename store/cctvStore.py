@@ -1,12 +1,14 @@
 import requests
-from torch.multiprocessing import Value
+#from torch.multiprocessing import Value
 import json
 import pickle
 
 class EventRegionValue:
     def __init__(self, roiPickle, roePickle):
-        self.roiValue = Value('L', id(roiPickle))
-        self.roeValue = Value('L', id(roePickle)) 
+        #self.roiValue = Value('L', id(roiPickle))
+        #self.roeValue = Value('L', id(roePickle)) 
+        self.roiPickle = roiPickle
+        self.roePickle = roePickle
 
 class DetectCCTV():
     def __init__(self):
@@ -25,7 +27,8 @@ class DetectCCTV():
         self.roiPickle = pickle.dumps("")
         self.roePickle = pickle.dumps("")
         
-        self.eventRegionUpdateFlag = Value('b', False)
+        #self.eventRegionUpdateFlag = Value('b', False)
+        self.eventRegionUpdateFlag = False
         
     def getData(self, row: dict):
         keys = row.keys() if row else []
