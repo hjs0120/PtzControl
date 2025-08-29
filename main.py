@@ -37,6 +37,7 @@ MQTT_PORT    = int(os.getenv("MQTT_PORT", CONFIG.get("MQTT_PORT", 1883)))
 MQTT_USER    = os.getenv("MQTT_USERNAME", CONFIG.get("MQTT_USERNAME", "")) or None
 MQTT_PASS    = os.getenv("MQTT_PASSWORD", CONFIG.get("MQTT_PASSWORD", "")) or None
 MQTT_TOPIC   = os.getenv("MQTT_TOPIC",    CONFIG.get("MQTT_TOPIC", "detect/events")).rstrip("/")
+MQTT_CLIENT_ID = os.getenv("MQTT_CLIENT_ID", CONFIG.get("CLIENT_ID", "Ptz-Control"))
 
 # --- DRY 모드 플래그
 def _as_bool(v):
@@ -60,6 +61,99 @@ def load_backend():
     det_store.getData()
     ptz_store.getData()
     return det_store.detectCCTV, ptz_store.ptzCCTV
+
+
+def _coerce_lpv(val):
+    """
+    linkedPtzValue를 [(float,float) x 4]로 강제 캐스팅.
+    허용 입력:
+      - list: [[x,y], [x,y], [x,y], [x,y]]
+      - dict 쌍: [{"pan":..,"tilt":..}, ...] 또는 [{"x":..,"y":..}, ...]
+      - str(JSON): "[[...],[...],[...],[...]]"
+    실패 시 None 반환(→ 폴백/기본값 사용)
+    """
+    if val is None:
+        return None
+    # 문자열(JSON) → 파싱
+    if isinstance(val, str):
+        s = val.strip()
+        if (s.startswith("[") and s.endswith("]")) or (s.startswith("{") and s.endswith("}")):
+            try:
+                val = json.loads(s)
+            except Exception:
+                log.warning("linkedPtzValue JSON parse failed: %s", s[:80])
+                return None
+        else:
+            return None
+    # 리스트 → float 쌍 4개로
+    if isinstance(val, list) and len(val) >= 4:
+        out = []
+        try:
+            for p in val[:4]:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    out.append((float(p[0]), float(p[1])))
+                elif isinstance(p, dict) and "pan" in p and "tilt" in p:
+                    out.append((float(p["pan"]), float(p["tilt"])))
+                elif isinstance(p, dict) and "x" in p and "y" in p:
+                    out.append((float(p["x"]), float(p["y"])))
+                else:
+                    return None
+            return out if len(out) == 4 else None
+        except Exception:
+            return None
+    return None
+
+# ---------- Detect 중심 기본값/매핑 주입 ----------
+def _apply_detect_side_defaults(detect_cctvs, ptz_cctvs):
+    """
+    DetectCCTV별로:
+      - 어떤 PTZ에 연결되는지(_linked_ptz_index) 확정 (백엔드 값 우선)
+      - linkedPtzValue가 None/빈값이면 CONFIG.DEFAULT_DETECT_MAPS로 채움
+      - PTZ.linkedCCTV가 비었거나 누락되었으면 여기서 보완
+    """
+    defaults = CONFIG.get("DEFAULT_DETECT_MAPS", [])
+    def_by_detect = {int(d["detectIndex"]): d for d in defaults if "detectIndex" in d}
+    ptz_by_idx = {int(p.index): p for p in ptz_cctvs}
+
+    # PTZ.linkedCCTV 기본 보장
+    for p in ptz_cctvs:
+        if not getattr(p, "linkedCCTV", None):
+            p.linkedCCTV = []
+
+    for d in detect_cctvs:
+        _co = _coerce_lpv(getattr(d, "linkedPtzValue", None))
+        if _co is not None:
+            d.linkedPtzValue = _co
+
+        # 1) 백엔드에서 PTZ 연결이 이미 있으면 우선
+        found_ptz = None
+        for p in ptz_cctvs:
+            if int(d.index) in (getattr(p, "linkedCCTV", []) or []):
+                found_ptz = int(p.index); break
+        # 2) 없으면 config 기본으로
+        if found_ptz is None:
+            dd = def_by_detect.get(int(d.index))
+            if dd and int(dd.get("ptzIndex", 0)) in ptz_by_idx:
+                found_ptz = int(dd["ptzIndex"])
+                if int(d.index) not in ptz_by_idx[found_ptz].linkedCCTV:
+                    ptz_by_idx[found_ptz].linkedCCTV.append(int(d.index))
+        # 3) 라우팅용 저장
+        d._linked_ptz_index = found_ptz
+        # 4) 보정 4점 없으면 config로 채움
+        if not getattr(d, "linkedPtzValue", None):
+            dd = def_by_detect.get(int(d.index))
+            if dd and dd.get("linkedPtzValue"):
+                _co = _coerce_lpv(dd["linkedPtzValue"])
+                if _co is not None:
+                    d.linkedPtzValue = _co
+    # 디버그 로그
+    try:
+        pairs = [(int(d.index), getattr(d, "_linked_ptz_index", None)) for d in detect_cctvs]
+        log.info("[INIT] detect→ptz mapping: %s", pairs)
+    except Exception:
+        pass
+
+
 
 class PTZRuntime:
     """PTZ 1대에 대한 제어 워커(큐 기반)"""
@@ -146,36 +240,13 @@ class PTZRuntime:
             log.info(f"[PTZ{self.spec.index}] xy -> dispatch from CCTV{payload['srcIndex']} ({payload['x']},{payload['y']})")
 
 def build_ptz_runtimes(detect_cctvs: List[DetectCCTV], ptz_cctvs: List[PtzCCTV]) -> Dict[int, PTZRuntime]:
-    # 원본 setProcess()처럼: PTZ마다 linkedCCTV에 해당하는 DetectCCTV를 모아 Ptz 인스턴스 구성 :contentReference[oaicite:3]{index=3}
-    detect_by_idx = {d.index: d for d in detect_cctvs}
+    """
+    Detect 중심 매핑: d._linked_ptz_index 기준으로 PTZ별 Detect 리스트 구성
+    """
     ptz_map: Dict[int, PTZRuntime] = {}
-    defaults = CONFIG.get("DEFAULT_LINK_MAPS", [])
-
-    def _find_map(ptz_index: int):
-        for m in defaults:
-            if int(m.get("ptzIndex", -1)) == int(ptz_index):
-                return m
-        return None
-
     for p in ptz_cctvs:
-        # 1) 연결 디텍트 목록: 백엔드 없으면 config.detects로 대체
-        linked = getattr(p, "linkedCCTV", []) or []
-        if not linked:
-            m = _find_map(p.index)
-            if m:
-                linked = [d["index"] for d in m.get("detects", []) if "index" in d]
-                setattr(p, "linkedCCTV", linked)
-        det_for_ptz = [detect_by_idx[i] for i in linked if i in detect_by_idx]
-
-        # 2) 디텍트별 4점 보정 주입: 각 DetectCCTV.linkedPtzValue가 비어있으면 config 값 주입
-        m = _find_map(p.index)
-        if m:
-            map_by_detect = { int(d["index"]): d.get("linkedPtzValue") for d in m.get("detects", []) if "index" in d }
-            for d in det_for_ptz:
-                if not getattr(d, "linkedPtzValue", None):
-                    d.linkedPtzValue = map_by_detect.get(int(d.index))
-        # DRY_MODE면 임시 linkedPtzValue 주입
-        rt = PTZRuntime(p, det_for_ptz, onvif_port=80, dry=DRY_MODE, fallback_linked=FALLBACK_LINKED)
+        det_for_ptz = [d for d in detect_cctvs if getattr(d, "_linked_ptz_index", None) == int(p.index)]
+        rt = PTZRuntime(p, det_for_ptz, onvif_port=80, dry=DRY_MODE, fallback_linked=None)
         rt.start()
         ptz_map[p.index] = rt
     return ptz_map
@@ -183,21 +254,14 @@ def build_ptz_runtimes(detect_cctvs: List[DetectCCTV], ptz_cctvs: List[PtzCCTV])
 # ---------- MQTT ----------
 import paho.mqtt.client as mqtt
 
-def start_mqtt(ptz_map: Dict[int, PTZRuntime], ptz_cctvs: List[PtzCCTV]):
-    # CCTV -> PTZ 인덱스 매핑 (linkedCCTV 기반; 없으면 DEFAULT_LINK_MAPS 폴백)
-    cctv_to_ptz: Dict[int, int] = {}
-    defaults = CONFIG.get("DEFAULT_LINK_MAPS", [])
-    def _defaults_for(ptz_index: int):
-        for m in defaults:
-            if int(m.get("ptzIndex", -1)) == int(ptz_index):
-                return [d["index"] for d in m.get("detects", []) if "index" in d]
-        return []
-    for p in ptz_cctvs:
-        linked = getattr(p, "linkedCCTV", []) or _defaults_for(p.index)
-        for c_idx in linked:
-            cctv_to_ptz[int(c_idx)] = p.index
+def start_mqtt(ptz_map: Dict[int, PTZRuntime], ptz_cctvs: List[PtzCCTV], detect_cctvs: List[DetectCCTV]):
+    # Detect 중심: 각 Detect의 _linked_ptz_index로 라우팅 테이블 작성
+    cctv_to_ptz: Dict[int, int] = {
+        int(d.index): int(getattr(d, "_linked_ptz_index"))
+        for d in detect_cctvs if getattr(d, "_linked_ptz_index", None) is not None
+    }
 
-    cli = mqtt.Client(client_id="ptz-worker", clean_session=True)
+    cli = mqtt.Client(client_id=MQTT_CLIENT_ID, clean_session=True)
     if MQTT_USER:
         cli.username_pw_set(MQTT_USER, MQTT_PASS)
 
@@ -257,8 +321,10 @@ def start_mqtt(ptz_map: Dict[int, PTZRuntime], ptz_cctvs: List[PtzCCTV]):
 # ---------- entry ----------
 def main():
     detect_cctvs, ptz_cctvs = load_backend()
+    # Detect 중심 기본값/매핑 적용
+    _apply_detect_side_defaults(detect_cctvs, ptz_cctvs)
     ptz_map = build_ptz_runtimes(detect_cctvs, ptz_cctvs)
-    start_mqtt(ptz_map, ptz_cctvs)
+    start_mqtt(ptz_map, ptz_cctvs, detect_cctvs)
 
 if __name__ == "__main__":
     main()
