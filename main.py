@@ -37,7 +37,8 @@ MQTT_PORT    = int(os.getenv("MQTT_PORT", CONFIG.get("MQTT_PORT", 1883)))
 MQTT_USER    = os.getenv("MQTT_USERNAME", CONFIG.get("MQTT_USERNAME", "")) or None
 MQTT_PASS    = os.getenv("MQTT_PASSWORD", CONFIG.get("MQTT_PASSWORD", "")) or None
 MQTT_TOPIC   = os.getenv("MQTT_TOPIC",    CONFIG.get("MQTT_TOPIC", "detect/events")).rstrip("/")
-MQTT_CLIENT_ID = os.getenv("MQTT_CLIENT_ID", CONFIG.get("CLIENT_ID", "Ptz-Control"))
+MQTT_CLIENT_ID = os.getenv("CLIENT_ID_ptz_control", CONFIG.get("CLIENT_ID_ptz_control", "ptz-Control"))
+SERVER_INDEX = int(os.getenv("SERVER_INDEX", CONFIG.get("SERVER_INDEX", 1)))
 
 # --- DRY 모드 플래그
 def _as_bool(v):
@@ -61,6 +62,21 @@ def load_backend():
     det_store.getData()
     ptz_store.getData()
     return det_store.detectCCTV, ptz_store.ptzCCTV
+
+def _filter_by_server_idx(items, server_idx: int):
+    """
+    각 카메라 객체의 videoServerIdx가 server_idx인 것만 반환.
+    (문자열로 내려와도 int 변환 시도)
+    """
+    out = []
+    for it in items:
+        v = getattr(it, "videoServerIdx", None)
+        if v is not None:
+            try: v = int(v)
+            except: pass
+        if v == server_idx:
+            out.append(it)
+    return out
 
 
 def _coerce_lpv(val):
@@ -321,10 +337,23 @@ def start_mqtt(ptz_map: Dict[int, PTZRuntime], ptz_cctvs: List[PtzCCTV], detect_
 # ---------- entry ----------
 def main():
     detect_cctvs, ptz_cctvs = load_backend()
-    # Detect 중심 기본값/매핑 적용
+    # 서버 인덱스 기반 필터링(명시 필드 videoServerIdx 사용)
+    srv_idx = SERVER_INDEX
+    detect_cctvs = _filter_by_server_idx(detect_cctvs, srv_idx)
+    ptz_cctvs    = _filter_by_server_idx(ptz_cctvs,    srv_idx)
+    # (선택) 안정된 순서를 원하면 index 기준 정렬
+    try:
+        detect_cctvs.sort(key=lambda x: (x.index is None, int(x.index)))
+        ptz_cctvs.sort(key=lambda x: (x.index is None, int(x.index)))
+    except Exception:
+        pass
+    log.info(f"[INIT] serverIndex={srv_idx} → detect={len(detect_cctvs)}, ptz={len(ptz_cctvs)}")
+
+    # Detect 중심 기본값/매핑 적용(필터된 리스트에 대해)
     _apply_detect_side_defaults(detect_cctvs, ptz_cctvs)
     ptz_map = build_ptz_runtimes(detect_cctvs, ptz_cctvs)
     start_mqtt(ptz_map, ptz_cctvs, detect_cctvs)
+
 
 if __name__ == "__main__":
     main()
